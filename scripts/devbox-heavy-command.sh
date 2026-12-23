@@ -137,6 +137,30 @@ classify_heavy_command() {
   return 1
 }
 
+# Language servers and watchers never exit, so a slot one takes is never given back. They
+# take none. What bounds their memory instead is the scope every gated command gets: the
+# same per-job MemoryMax each, under the same slice MemoryMax all heavy jobs share.
+is_long_running() {
+  local arg is_tsc=false is_turbo=false
+  [[ "$command_name" == tsc ]] && is_tsc=true
+  [[ "$command_name" == turbo ]] && is_turbo=true
+  for arg in "$@"; do
+    case "$arg" in
+      --lsp | --lsp=* | --stdio | --node-ipc) return 0 ;;
+      --watch | --watch=true | --watchAll | --watchAll=true | --hot) return 0 ;;
+      watch:* | *:watch | *:watch:*) return 0 ;;
+      # Elsewhere `-w` names an npm workspace and `watch` filters `bun test` files.
+      -w) [[ "$is_tsc" == true ]] && return 0 ;;
+      watch) [[ "$is_turbo" == true ]] && return 0 ;;
+    esac
+    case "${arg##*/}" in
+      tsc | tsc.js) is_tsc=true ;;
+      turbo) is_turbo=true ;;
+    esac
+  done
+  return 1
+}
+
 runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 lock_dir="$runtime_dir/agent-devbox"
 scope_bootstrap_arg=--devbox-heavy-job-scope-bootstrap-v1
@@ -222,10 +246,31 @@ real_command=$(resolve_real_command) || {
   exit 127
 }
 
+# Package-manager subcommands and `bun x` reject `--preload=`. The first word that is not
+# a flag names the subcommand; after a two-word flag such as `--cwd dir` Bun treats that
+# word as a script name anyway, so the flag's value landing here changes nothing.
+bun_rejects_preload() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      -e | -p | --eval | --print) return 1 ;;
+      -*) ;;
+      install | i | ci | add | a | remove | rm | r | uninstall | update | up) return 0 ;;
+      audit | outdated | dedupe | prune | list | why | info | pm | whoami) return 0 ;;
+      patch | patch-commit | link | unlink | publish | x) return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
 real_command_argv=("$real_command")
 bun_kill_guard=${DEVBOX_BUN_KILL_GUARD:-}
-if [[ "$command_name" == bun && -n "$bun_kill_guard" && -r "$bun_kill_guard" ]]; then
-  real_command_argv+=(--preload "$bun_kill_guard")
+# Always the one-word form: Bun reads `--preload <file> run lint` as "run a script", and
+# `run lint` then prints usage and exits 0 without running anything.
+if [[ "$command_name" == bun && -n "$bun_kill_guard" && -r "$bun_kill_guard" ]] &&
+   ! bun_rejects_preload "$@"; then
+  real_command_argv+=("--preload=$bun_kill_guard")
 fi
 
 if ! classify_heavy_command "$@"; then
@@ -278,13 +323,17 @@ slot_held_by_ancestor() {
 
 shopt -u varredir_close 2>/dev/null || true
 slot_fd=
+# Takes a free slot and records the holder in its lock file for the waiters' report.
 try_take_slot() {
-  local index path fd
+  local index path fd description
   for ((index = 0; index < slots; index++)); do
     path=$(slot_lock_path "$index")
     exec {fd}>>"$path"
     if /usr/bin/flock -n "$fd"; then
       slot_fd=$fd
+      description="$command_name $*"
+      description=${description//$'\n'/ }
+      printf '%(%F %T)T\t%s\t%s\n' -1 "$$" "${description:0:160} (in $PWD)" >"$path"
       return 0
     fi
     exec {fd}>&-
@@ -292,9 +341,31 @@ try_take_slot() {
   return 1
 }
 
+# A record outlives its job, and a hand-written `flock` leaves it untouched, so it counts
+# only while the recorded process still has that slot file open.
+report_slot_holders() {
+  local index path since pid description
+  for ((index = 0; index < slots; index++)); do
+    path=$(slot_lock_path "$index")
+    since= pid= description=
+    IFS=$'\t' read -r since pid description 2>/dev/null <"$path" || true
+    if [[ "$pid" =~ ^[0-9]+$ &&
+          -n $(find "/proc/$pid/fd" -maxdepth 1 -lname "$path" -print -quit 2>/dev/null) ]]; then
+      echo "devbox:   slot $index held since $since by pid $pid: $description"
+    else
+      echo "devbox:   slot $index held by a process the gate did not record"
+    fi
+  done >&2
+}
+
+long_running=false
+if is_long_running "$@"; then
+  long_running=true
+fi
+
 # Waiting polls the pool instead of blocking on one file: with several slots there is no
 # single descriptor to sleep on, and a second's latency is nothing next to a build.
-if ! slot_held_by_ancestor && ! try_take_slot; then
+if [[ "$long_running" == false ]] && ! slot_held_by_ancestor && ! try_take_slot "$@"; then
   wait_timeout=${DEVBOX_HEAVY_JOB_WAIT_TIMEOUT_SEC:-1800}
   warn_after=${DEVBOX_HEAVY_JOB_WARN_AFTER_SEC:-5}
   waiting_message="devbox: waiting for the shared heavy-job slot ($command_name $*)"
@@ -303,9 +374,10 @@ if ! slot_held_by_ancestor && ! try_take_slot; then
   warned=false
   if (( warn_after == 0 )); then
     echo "$waiting_message" >&2
+    report_slot_holders
     warned=true
   fi
-  until try_take_slot; do
+  until try_take_slot "$@"; do
     waited=$((SECONDS - wait_started))
     if (( wait_timeout > 0 && waited >= wait_timeout )); then
       echo "devbox: timed out waiting for the shared heavy-job slot after ${wait_timeout}s ($command_name $*)" >&2
@@ -313,6 +385,7 @@ if ! slot_held_by_ancestor && ! try_take_slot; then
     fi
     if [[ "$warned" == false ]] && (( waited >= warn_after )); then
       echo "$waiting_message" >&2
+      report_slot_holders
       warned=true
     fi
     sleep 1
@@ -395,11 +468,18 @@ scope_available() {
 }
 
 if scope_available; then
+  # The bootstrap shell registers the scope so that nested jobs run under this job's
+  # slot. A long-running command holds none, so what it starts must queue on its own;
+  # without the shell it also keeps this PID, and its caller's signals reach it.
+  scope_bootstrap=("$script_path" "$scope_bootstrap_arg")
+  if [[ "$long_running" == true ]]; then
+    scope_bootstrap=()
+  fi
   exec systemd-run --user --scope --quiet --collect --slice="$heavy_slice" \
     -p "MemoryMax=$memory_max" \
     -p "MemorySwapMax=0" \
     -p "OOMPolicy=continue" \
-    -- "$script_path" "$scope_bootstrap_arg" "${real_command_argv[@]}" "$@"
+    -- "${scope_bootstrap[@]}" "${real_command_argv[@]}" "$@"
 fi
 
 exec "${real_command_argv[@]}" "$@"
