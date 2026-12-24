@@ -65,6 +65,12 @@ classify_heavy_path() {
   case "${1##*/}" in
     generate-declarations.ts) mark_heavy generate ;;
     typecheck-partitions.ts | tsc | tsc.js) mark_heavy typecheck ;;
+    # Repo test drivers (`bun scripts/test.ts`, `scripts/test-native-chunks.ts`,
+    # `scripts/run-api-test-lanes.ts`, `scripts/verify.ts`) fan out into dozens of
+    # `bun test` workers through process.execPath, which never passes this shim again.
+    # Gating only the driver's arguments missed them: their workers ran unqueued
+    # beside the pool and drove the box into swap.
+    test.ts | test.mts | test-*.ts | test-*.mts | run-*test*.ts | verify.ts) mark_heavy test ;;
     *) return 1 ;;
   esac
 }

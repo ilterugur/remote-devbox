@@ -376,6 +376,13 @@ must_queue tsc --noEmit --watch=false
 # `-w` is a workspace to npm and `watch` a file filter to bun test, not watch mode.
 must_queue npm run build -w api
 must_queue bun test watch
+# A repository's test driver starts its workers through process.execPath, past this shim, so
+# the driver itself has to hold the slot. Other scripts of the same kind stay light.
+for driver in test.ts test.mts test-native-chunks.ts run-api-test-lanes.ts verify.ts; do
+  must_queue bun "scripts/$driver"
+done
+must_not_queue bun scripts/latest.ts
+must_not_queue bun scripts/verify-links.ts
 release_slot
 
 # Several idle language servers, then a build.
