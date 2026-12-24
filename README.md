@@ -59,6 +59,13 @@ apply. The other settings apply to newly launched agent processes: Claude profil
 launchers pick them up on the next launch; an already-running managed Codex code-mode
 host needs an explicit service restart before its inherited environment changes.
 
+Language servers and watchers (`--lsp`, `--stdio`, `--node-ipc`, `--watch`, `--hot`,
+`tsc -w`, `turbo watch`, `*:watch` scripts) never exit, so they take no slot. Each still
+runs in a scope with the per-job `memory_max`, under the slice's `total_memory_max`; with
+`total_memory_max: ''` or no reachable user manager, nothing bounds their combined
+memory. The builds a watcher starts queue like any other. A queued command lists who
+holds each slot and since when.
+
 ```yaml
 host:
   heavy_job_gate:
